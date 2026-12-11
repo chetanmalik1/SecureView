@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { useState, useEffect, useMemo, useRef } from 'react'
+import { io } from 'socket.io-client'
 
 export default function App() {
   const [search, setSearch] = useState('')
@@ -7,10 +8,103 @@ export default function App() {
   const [timeRange, setTimeRange] = useState('')
   const [paused, setPaused] = useState(false)
 
-  // Stream state - pending socket ingestion
+  // Real-time stream state
   const [events, setEvents] = useState([])
   const [alerts, setAlerts] = useState([])
+  const [isStreaming, setIsStreaming] = useState(false)
+  const [logSource, setLogSource] = useState('demo_firewall.log')
+  const [engineMetrics, setEngineMetrics] = useState({
+    windowEntries: 0,
+    activeIPs: 0,
+    bruteForceCount: 0,
+    totalEvents: 0
+  })
 
+  const socketRef = useRef(null)
+  const pausedRef = useRef(paused)
+  pausedRef.current = paused
+
+  useEffect(() => {
+    // Connect to SecureView SIEM Backend on port 3001
+    const socket = io('http://localhost:3001', {
+      transports: ['websocket', 'polling']
+    })
+    socketRef.current = socket
+
+    socket.on('initial_state', (data) => {
+      if (data.logs && data.logs.length > 0) {
+        setEvents(data.logs)
+      }
+      if (data.alerts && data.alerts.length > 0) {
+        setAlerts(data.alerts)
+      }
+      if (data.dsMetrics || data.stats) {
+        setEngineMetrics({
+          windowEntries: data.dsMetrics?.totalWindowEntries || 0,
+          activeIPs: data.dsMetrics?.activeIPs || 0,
+          bruteForceCount: data.stats?.bruteForceCount || 0,
+          totalEvents: data.stats?.totalLogs || 0
+        })
+      }
+      if (data.streamStatus) {
+        setIsStreaming(data.streamStatus.isStreaming)
+        if (data.streamStatus.source) {
+          setLogSource(data.streamStatus.source)
+        }
+      }
+    })
+
+    socket.on('new_event', (event) => {
+      if (!pausedRef.current) {
+        setEvents((prev) => [event, ...prev.slice(0, 199)])
+      }
+    })
+
+    socket.on('new_alert', (newAlert) => {
+      setAlerts((prev) => [newAlert, ...prev.slice(0, 49)])
+    })
+
+    socket.on('engine_update', (metrics) => {
+      setEngineMetrics((prev) => ({ ...prev, ...metrics }))
+    })
+
+    socket.on('stream_status', (status) => {
+      setIsStreaming(status.isStreaming)
+      if (status.source) setLogSource(status.source)
+    })
+
+    socket.on('stream_reset', () => {
+      setEvents([])
+      setAlerts([])
+      setEngineMetrics({
+        windowEntries: 0,
+        activeIPs: 0,
+        bruteForceCount: 0,
+        totalEvents: 0
+      })
+    })
+
+    return () => {
+      socket.disconnect()
+    }
+  }, [])
+
+  // Stream controls
+  const handleToggleStream = () => {
+    if (!socketRef.current) return
+    if (isStreaming) {
+      socketRef.current.emit('stop_stream')
+    } else {
+      socketRef.current.emit('start_stream')
+    }
+  }
+
+  const handleResetStream = () => {
+    if (!socketRef.current) return
+    socketRef.current.emit('reset_stream')
+  }
+
+  // Filter calculations
   const hasFilter = search !== '' || action !== 'all' || protocol !== '' || timeRange !== ''
 
   function clearFilters() {
@@ -20,40 +114,125 @@ export default function App() {
     setTimeRange('')
   }
 
+  const filteredEvents = useMemo(() => {
+    return events.filter((ev) => {
+      // Search filter (IP or Port)
+      if (search) {
+        const q = search.toLowerCase()
+        const matchSrc = ev.src_ip?.toLowerCase().includes(q)
+        const matchDst = ev.dst_ip?.toLowerCase().includes(q)
+        const matchPort = String(ev.port).includes(q)
+        if (!matchSrc && !matchDst && !matchPort) return false
+      }
+
+      // Action filter
+      if (action !== 'all') {
+        const evAction = ev.action?.toLowerCase() === 'block' ? 'deny' : ev.action?.toLowerCase()
+        if (evAction !== action.toLowerCase()) return false
+      }
+
+      // Protocol filter
+      if (protocol && ev.protocol?.toUpperCase() !== protocol.toUpperCase()) {
+        return false
+      }
+
+      return true
+    })
+  }, [events, search, action, protocol])
+
+  // Analytics: Top Attackers (from Deny/Block events or alerts)
+  const topAttackers = useMemo(() => {
+    const counts = {}
+    events.forEach((ev) => {
+      const isBlocked = ev.action?.toLowerCase() === 'deny' || ev.action?.toLowerCase() === 'block'
+      if (isBlocked && ev.src_ip) {
+        counts[ev.src_ip] = (counts[ev.src_ip] || 0) + 1
+      }
+    })
+    return Object.entries(counts)
+      .map(([ip, count]) => ({ ip, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 3)
+  }, [events])
+
+  // Analytics: Top Targeted Ports
+  const topPorts = useMemo(() => {
+    const counts = {}
+    events.forEach((ev) => {
+      if (ev.port) {
+        const portName = ev.port === 22 ? '22 (SSH)' : ev.port === 3389 ? '3389 (RDP)' : ev.port === 80 ? '80 (HTTP)' : ev.port === 443 ? '443 (HTTPS)' : ev.port === 23 ? '23 (Telnet)' : String(ev.port)
+        counts[portName] = (counts[portName] || 0) + 1
+      }
+    })
+    return Object.entries(counts)
+      .map(([port, count]) => ({ port, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 3)
+  }, [events])
+
+  const formatTime = (ts) => {
+    if (!ts) return ''
+    try {
+      const d = new Date(ts)
+      return isNaN(d.getTime()) ? String(ts).slice(0, 19) : d.toTimeString().split(' ')[0]
+    } catch {
+      return String(ts)
+    }
+  }
+
   return (
     <div className="dashboard">
 
       <header className="topbar">
-        <span className="topbar-name">SecureView</span>
+        <span className="topbar-name">SecureView SIEM</span>
 
         <div className="topbar-right">
+          <button
+            className={`topbar-btn ${isStreaming ? 'btn-stream-stop' : 'btn-stream-start'}`}
+            onClick={handleToggleStream}
+            title={isStreaming ? 'Stop streaming logs' : 'Start streaming demo firewall logs'}
+          >
+            {isStreaming ? '■ Stop Stream' : '▶ Start Demo Stream'}
+          </button>
+
+          <button
+            className="topbar-btn btn-stream-reset"
+            onClick={handleResetStream}
+            title="Clear SQLite database and reset sliding window state"
+          >
+            ↺ Reset Demo
+          </button>
+
           <div className="status">
             <span className="status-lbl">Log source</span>
-            <span className="status-val">none configured</span>
+            <span className="status-val">
+              <span className={`status-dot ${isStreaming ? 'active' : ''}`}></span>
+              {logSource}
+            </span>
           </div>
 
           <div className="status">
             <span className="status-lbl">Stream</span>
-            <span className="status-val">offline</span>
+            <span className="status-val">{isStreaming ? 'streaming' : 'idle'}</span>
           </div>
 
           <div className="status">
             <span className="status-lbl">Events</span>
-            <span className="status-val">0</span>
+            <span className="status-val">{engineMetrics.totalEvents || events.length}</span>
           </div>
 
           <button
             className="topbar-btn"
-            disabled
-            title="No events to export"
+            disabled={events.length === 0}
+            title={events.length === 0 ? 'No events to export' : 'Export events as CSV'}
             aria-label="Export events as CSV"
           >
             Export CSV
           </button>
           <button
             className="topbar-btn"
-            disabled
-            title="No events to export"
+            disabled={events.length === 0}
+            title={events.length === 0 ? 'No events to export' : 'Export events as PDF'}
             aria-label="Export events as PDF"
           >
             Export PDF
@@ -86,7 +265,7 @@ export default function App() {
         <select
           className={`filter-select${protocol ? ' active' : ''}`}
           value={protocol}
-          onChange={e => setProtocol(e.target.value)}
+          onChange={(e) => setProtocol(e.target.value)}
           aria-label="Filter by protocol"
         >
           <option value="">All protocols</option>
@@ -135,7 +314,7 @@ export default function App() {
 
         <section className="feed" aria-label="Live event feed">
           <div className="panel-head">
-            <span className="panel-lbl">Live feed</span>
+            <span className="panel-lbl">Live feed {isStreaming && '(streaming)'}</span>
           </div>
 
           <div className="feed-scroll">
@@ -161,7 +340,7 @@ export default function App() {
                 </tr>
               </thead>
               <tbody>
-                {events.length === 0 && (
+                {filteredEvents.length === 0 ? (
                   <tr>
                     <td colSpan={7}>
                       <div className="feed-empty">
@@ -174,12 +353,28 @@ export default function App() {
                               </button>
                             </>
                           ) : (
-                            'No events yet. Waiting for log source.'
+                            'No events yet. Click "Start Demo Stream" above to stream demo firewall logs.'
                           )}
                         </p>
                       </div>
                     </td>
                   </tr>
+                ) : (
+                  filteredEvents.map((ev, idx) => (
+                    <tr key={ev.id || idx}>
+                      <td>{formatTime(ev.timestamp)}</td>
+                      <td>{ev.src_ip}</td>
+                      <td>{ev.dst_ip}</td>
+                      <td>{ev.port}</td>
+                      <td>{ev.protocol}</td>
+                      <td>
+                        <span className={`badge-action ${ev.action?.toLowerCase() === 'deny' || ev.action?.toLowerCase() === 'block' ? 'deny' : 'allow'}`}>
+                          {ev.action?.toUpperCase() === 'BLOCK' ? 'DENY' : ev.action?.toUpperCase()}
+                        </span>
+                      </td>
+                      <td>{ev.bytes || 0}</td>
+                    </tr>
+                  ))
                 )}
               </tbody>
             </table>
@@ -188,14 +383,28 @@ export default function App() {
 
         <aside className="alerts" aria-label="Alerts and incident timeline">
           <div className="panel-head">
-            <span className="panel-lbl">Alerts</span>
+            <span className="panel-lbl">Active Alerts ({alerts.length})</span>
           </div>
 
           <div className="alerts-scroll">
-            {alerts.length === 0 && (
+            {alerts.length === 0 ? (
               <p className="empty">
-                No active alerts. Connect a log source to begin threat detection.
+                No active alerts. Connect a log source or click "Start Demo Stream" to begin threat detection.
               </p>
+            ) : (
+              alerts.map((al, idx) => (
+                <div key={al.id || idx} className="alert-card">
+                  <div className="alert-header">
+                    <span className="alert-title">{al.type?.replace('_', ' ')}</span>
+                    <span className="alert-severity">{al.severity || 'CRITICAL'}</span>
+                  </div>
+                  <div className="alert-meta">
+                    <strong>{al.src_ip}</strong> ➔ Port {al.target_port} ({al.protocol || 'TCP'})
+                  </div>
+                  <div className="alert-msg">{al.message}</div>
+                  <div className="alert-time">{formatTime(al.timestamp)}</div>
+                </div>
+              ))
             )}
           </div>
         </aside>
@@ -206,9 +415,18 @@ export default function App() {
               <span className="panel-lbl">Top attackers</span>
             </div>
             <div className="stat-body">
-              <p className="empty">
-                No attacker data available. Waiting for log stream.
-              </p>
+              {topAttackers.length === 0 ? (
+                <p className="empty">No attacker data available yet.</p>
+              ) : (
+                <div className="stat-list">
+                  {topAttackers.map((item) => (
+                    <div key={item.ip} className="stat-list-item">
+                      <span className="stat-item-label">{item.ip}</span>
+                      <span className="stat-item-count">{item.count} hits</span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </section>
 
@@ -217,9 +435,18 @@ export default function App() {
               <span className="panel-lbl">Top targeted ports</span>
             </div>
             <div className="stat-body">
-              <p className="empty">
-                No port activity recorded yet.
-              </p>
+              {topPorts.length === 0 ? (
+                <p className="empty">No port activity recorded yet.</p>
+              ) : (
+                <div className="stat-list">
+                  {topPorts.map((item) => (
+                    <div key={item.port} className="stat-list-item">
+                      <span className="stat-item-label">{item.port}</span>
+                      <span className="stat-item-count">{item.count} reqs</span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </section>
 
@@ -230,7 +457,9 @@ export default function App() {
             <div className="stat-body">
               <div className="det-row">
                 <span>Brute-force attempts</span>
-                <span className="det-val">0</span>
+                <span className={`det-val ${engineMetrics.bruteForceCount > 0 ? 'alert-count' : ''}`}>
+                  {engineMetrics.bruteForceCount}
+                </span>
               </div>
               <div className="det-row">
                 <span>Port scans</span>
@@ -244,19 +473,19 @@ export default function App() {
 
       <footer className="engine" aria-label="Engine status">
         <span className="engine-item">
-          <span className="engine-lbl">queue</span>0 / 1024
+          <span className="engine-lbl">queue</span>{events.length} / 1024
         </span>
         <span className="engine-sep" aria-hidden="true">·</span>
         <span className="engine-item">
-          <span className="engine-lbl">index entries</span>0
+          <span className="engine-lbl">index entries</span>{engineMetrics.activeIPs}
         </span>
         <span className="engine-sep" aria-hidden="true">·</span>
         <span className="engine-item">
-          <span className="engine-lbl">heap size</span>0
+          <span className="engine-lbl">heap size</span>{topAttackers.length}
         </span>
         <span className="engine-sep" aria-hidden="true">·</span>
         <span className="engine-item">
-          <span className="engine-lbl">window entries</span>0
+          <span className="engine-lbl">window entries</span>{engineMetrics.windowEntries}
         </span>
       </footer>
 
