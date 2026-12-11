@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from 'react'
 import { io } from 'socket.io-client'
+import { exportEventsToPdf } from './exportPdf.js'
 
 export default function App() {
   const [search, setSearch] = useState('')
@@ -9,40 +10,56 @@ export default function App() {
   const [paused, setPaused] = useState(false)
 
   // Real-time stream state
+  const [connected, setConnected] = useState(false)
   const [events, setEvents] = useState([])
   const [alerts, setAlerts] = useState([])
   const [isStreaming, setIsStreaming] = useState(false)
   const [logSource, setLogSource] = useState('demo_firewall.log')
   const [engineMetrics, setEngineMetrics] = useState({
+    queueSize: 0,
+    indexEntries: 0,
+    heapSize: 0,
     windowEntries: 0,
     activeIPs: 0,
     bruteForceCount: 0,
+    portScanCount: 0,
     totalEvents: 0
   })
 
   const socketRef = useRef(null)
   const pausedRef = useRef(paused)
   pausedRef.current = paused
+  const backendUrl = `http://${window.location.hostname || 'localhost'}:3001`
 
   useEffect(() => {
     // Connect to SecureView SIEM Backend on port 3001
-    const socket = io('http://localhost:3001', {
-      transports: ['websocket', 'polling']
+    const socket = io(backendUrl, {
+      transports: ['websocket', 'polling'],
+      reconnectionAttempts: Infinity,
+      reconnectionDelay: 500
     })
     socketRef.current = socket
 
+    socket.on('connect', () => {
+      setConnected(true)
+    })
+
+    socket.on('disconnect', () => {
+      setConnected(false)
+    })
+
     socket.on('initial_state', (data) => {
-      if (data.logs && data.logs.length > 0) {
-        setEvents(data.logs)
-      }
-      if (data.alerts && data.alerts.length > 0) {
-        setAlerts(data.alerts)
-      }
+      setEvents(data.logs || [])
+      setAlerts(data.alerts || [])
       if (data.dsMetrics || data.stats) {
         setEngineMetrics({
+          queueSize: data.dsMetrics?.queueSize || 0,
+          indexEntries: data.dsMetrics?.indexEntries || 0,
+          heapSize: data.dsMetrics?.heapSize || 0,
           windowEntries: data.dsMetrics?.totalWindowEntries || 0,
           activeIPs: data.dsMetrics?.activeIPs || 0,
           bruteForceCount: data.stats?.bruteForceCount || 0,
+          portScanCount: data.stats?.portScanCount || 0,
           totalEvents: data.stats?.totalLogs || 0
         })
       }
@@ -77,9 +94,13 @@ export default function App() {
       setEvents([])
       setAlerts([])
       setEngineMetrics({
+        queueSize: 0,
+        indexEntries: 0,
+        heapSize: 0,
         windowEntries: 0,
         activeIPs: 0,
         bruteForceCount: 0,
+        portScanCount: 0,
         totalEvents: 0
       })
     })
@@ -90,18 +111,30 @@ export default function App() {
   }, [])
 
   // Stream controls
-  const handleToggleStream = () => {
-    if (!socketRef.current) return
-    if (isStreaming) {
-      socketRef.current.emit('stop_stream')
-    } else {
-      socketRef.current.emit('start_stream')
+  const handleToggleStream = async () => {
+    const endpoint = isStreaming ? 'stop' : 'start'
+    if (socketRef.current?.connected) {
+      socketRef.current.emit(isStreaming ? 'stop_stream' : 'start_stream')
+      return
+    }
+    try {
+      await fetch(`${backendUrl}/api/stream/${endpoint}`, { method: 'POST' })
+      setIsStreaming(!isStreaming)
+    } catch (err) {
+      console.error('Failed to toggle demo stream:', err)
     }
   }
 
-  const handleResetStream = () => {
-    if (!socketRef.current) return
-    socketRef.current.emit('reset_stream')
+  const handleResetStream = async () => {
+    if (socketRef.current?.connected) {
+      socketRef.current.emit('reset_stream')
+      return
+    }
+    try {
+      await fetch(`${backendUrl}/api/stream/reset`, { method: 'POST' })
+    } catch (err) {
+      console.error('Failed to reset demo stream:', err)
+    }
   }
 
   // Filter calculations
@@ -115,6 +148,14 @@ export default function App() {
   }
 
   const filteredEvents = useMemo(() => {
+    const rangeDurations = {
+      '1h': 60 * 60 * 1000,
+      '6h': 6 * 60 * 60 * 1000,
+      '24h': 24 * 60 * 60 * 1000,
+      '7d': 7 * 24 * 60 * 60 * 1000
+    }
+    const cutoffTime = timeRange && rangeDurations[timeRange] ? Date.now() - rangeDurations[timeRange] : null
+
     return events.filter((ev) => {
       // Search filter (IP or Port)
       if (search) {
@@ -136,9 +177,53 @@ export default function App() {
         return false
       }
 
+      // Time range filter
+      if (cutoffTime !== null && ev.timestamp) {
+        const evTime = new Date(ev.timestamp).getTime()
+        if (!isNaN(evTime) && evTime < cutoffTime) return false
+      }
+
       return true
     })
-  }, [events, search, action, protocol])
+  }, [events, search, action, protocol, timeRange])
+
+  const handleExportCSV = () => {
+    const rowsToExport = filteredEvents.length > 0 ? filteredEvents : events
+    if (rowsToExport.length === 0) return
+
+    const headers = ['Time', 'Source IP', 'Destination IP', 'Port', 'Protocol', 'Action', 'Bytes']
+    const csvRows = [
+      headers.join(','),
+      ...rowsToExport.map((ev) => {
+        const vals = [
+          formatTime(ev.timestamp),
+          ev.src_ip || '',
+          ev.dst_ip || '',
+          ev.port ?? 0,
+          ev.protocol || '',
+          ev.action?.toUpperCase() === 'BLOCK' ? 'DENY' : (ev.action || '').toUpperCase(),
+          ev.bytes || 0
+        ]
+        return vals.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(',')
+      })
+    ]
+
+    const blob = new Blob([csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'secureview-events.csv'
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    URL.revokeObjectURL(url)
+  }
+
+  const handleExportPDF = () => {
+    const rowsToExport = filteredEvents.length > 0 ? filteredEvents : events
+    if (rowsToExport.length === 0) return
+    exportEventsToPdf(rowsToExport, alerts)
+  }
 
   // Analytics: Top Attackers (from Deny/Block events or alerts)
   const topAttackers = useMemo(() => {
@@ -213,7 +298,7 @@ export default function App() {
 
           <div className="status">
             <span className="status-lbl">Stream</span>
-            <span className="status-val">{isStreaming ? 'streaming' : 'idle'}</span>
+            <span className="status-val">{isStreaming ? 'streaming' : (connected ? 'connected' : 'disconnected')}</span>
           </div>
 
           <div className="status">
@@ -224,6 +309,7 @@ export default function App() {
           <button
             className="topbar-btn"
             disabled={events.length === 0}
+            onClick={handleExportCSV}
             title={events.length === 0 ? 'No events to export' : 'Export events as CSV'}
             aria-label="Export events as CSV"
           >
@@ -232,6 +318,7 @@ export default function App() {
           <button
             className="topbar-btn"
             disabled={events.length === 0}
+            onClick={handleExportPDF}
             title={events.length === 0 ? 'No events to export' : 'Export events as PDF'}
             aria-label="Export events as PDF"
           >
@@ -463,7 +550,9 @@ export default function App() {
               </div>
               <div className="det-row">
                 <span>Port scans</span>
-                <span className="det-val">0</span>
+                <span className={`det-val ${engineMetrics.portScanCount > 0 ? 'alert-count' : ''}`}>
+                  {engineMetrics.portScanCount}
+                </span>
               </div>
             </div>
           </section>
@@ -473,15 +562,15 @@ export default function App() {
 
       <footer className="engine" aria-label="Engine status">
         <span className="engine-item">
-          <span className="engine-lbl">queue</span>{events.length} / 1024
+          <span className="engine-lbl">queue</span>{engineMetrics.queueSize || events.length} / 1024
         </span>
         <span className="engine-sep" aria-hidden="true">·</span>
         <span className="engine-item">
-          <span className="engine-lbl">index entries</span>{engineMetrics.activeIPs}
+          <span className="engine-lbl">index entries</span>{engineMetrics.indexEntries || engineMetrics.activeIPs}
         </span>
         <span className="engine-sep" aria-hidden="true">·</span>
         <span className="engine-item">
-          <span className="engine-lbl">heap size</span>{topAttackers.length}
+          <span className="engine-lbl">heap size</span>{engineMetrics.heapSize}
         </span>
         <span className="engine-sep" aria-hidden="true">·</span>
         <span className="engine-item">

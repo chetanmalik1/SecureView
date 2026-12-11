@@ -111,11 +111,13 @@ export function getStats() {
   const logCount = db.prepare('SELECT COUNT(*) as count FROM firewall_logs').get().count
   const alertCount = db.prepare('SELECT COUNT(*) as count FROM alerts').get().count
   const bruteForceCount = db.prepare("SELECT COUNT(*) as count FROM alerts WHERE type = 'BRUTE_FORCE'").get().count
+  const portScanCount = db.prepare("SELECT COUNT(*) as count FROM alerts WHERE type = 'PORT_SCAN'").get().count
 
   return {
     totalLogs: logCount,
     totalAlerts: alertCount,
-    bruteForceCount
+    bruteForceCount,
+    portScanCount
   }
 }
 

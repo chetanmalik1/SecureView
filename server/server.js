@@ -3,8 +3,13 @@ import http from 'http'
 import { Server } from 'socket.io'
 import cors from 'cors'
 import { BruteForceDetector } from './engine/BruteForceDetector.js'
+import { PortScanDetector } from './engine/PortScanDetector.js'
+import { EventQueue } from './engine/EventQueue.js'
+import { InvertedIndex } from './engine/InvertedIndex.js'
+import { MinHeap } from './engine/MinHeap.js'
+import { Trie } from './engine/Trie.js'
 import { LogStreamer } from './streamer.js'
-import { getLogs, getAlerts, getStats, clearDatabase } from './db.js'
+import { getLogs, getAlerts, getStats } from './db.js'
 
 const app = express()
 const server = http.createServer(app)
@@ -19,19 +24,50 @@ const io = new Server(server, {
 app.use(cors())
 app.use(express.json())
 
-const detector = new BruteForceDetector({
-  windowMs: 15 * 1000, // 15s sliding window
-  threshold: 5,        // 5 blocked/auth attempts trigger brute force
+const bruteForceDetector = new BruteForceDetector({
+  windowMs: 15 * 1000,
+  threshold: 5,
   cooldownMs: 10 * 1000
 })
 
-const streamer = new LogStreamer(io, detector)
+const portScanDetector = new PortScanDetector({
+  windowMs: 15 * 1000,
+  portThreshold: 5,
+  cooldownMs: 10 * 1000
+})
+
+const eventQueue = new EventQueue(1024)
+const invertedIndex = new InvertedIndex()
+const alertHeap = new MinHeap()
+const ipTrie = new Trie()
+
+// Warm up in-memory data structures from persisted SQLite logs/alerts
+const existingLogs = getLogs(1024).reverse()
+for (const log of existingLogs) {
+  eventQueue.enqueue(log)
+  invertedIndex.addEvent(log)
+  if (log.src_ip) ipTrie.insert(log.src_ip)
+  if (log.dst_ip) ipTrie.insert(log.dst_ip)
+}
+const existingAlerts = getAlerts(50)
+for (const al of existingAlerts) {
+  alertHeap.insert(al)
+}
+
+const streamer = new LogStreamer(io, {
+  bruteForceDetector,
+  portScanDetector,
+  eventQueue,
+  invertedIndex,
+  alertHeap,
+  ipTrie
+})
 
 // REST API endpoints
 app.get('/api/status', (req, res) => {
   res.json({
     streamer: streamer.getStatus(),
-    detector: detector.getMetrics(),
+    detector: streamer.getEngineMetrics(),
     stats: getStats()
   })
 })
@@ -48,6 +84,23 @@ app.get('/api/alerts', (req, res) => {
 
 app.get('/api/stats', (req, res) => {
   res.json(getStats())
+})
+
+app.get('/api/search', (req, res) => {
+  const q = (req.query.q || '').trim()
+  if (!q) {
+    return res.json({ ips: [], events: eventQueue.toArray().reverse() })
+  }
+  const matchedIps = ipTrie.getAllWithPrefix(q)
+  const matchedEvents = []
+  if (matchedIps.length > 0) {
+    for (const ip of matchedIps) {
+      matchedEvents.push(...invertedIndex.searchByIP(ip))
+    }
+  } else {
+    matchedEvents.push(...invertedIndex.search(q))
+  }
+  res.json({ ips: matchedIps, events: matchedEvents })
 })
 
 app.post('/api/stream/start', (req, res) => {
@@ -67,12 +120,11 @@ app.post('/api/stream/reset', (req, res) => {
 
 // Socket.IO event handling
 io.on('connection', (socket) => {
-  // Send initial data to newly connected client
   socket.emit('initial_state', {
     logs: getLogs(50),
-    alerts: getAlerts(20),
+    alerts: alertHeap.size() > 0 ? alertHeap.toArray().slice(0, 20) : getAlerts(20),
     stats: getStats(),
-    dsMetrics: detector.getMetrics(),
+    dsMetrics: streamer.getEngineMetrics(),
     streamStatus: streamer.getStatus()
   })
 

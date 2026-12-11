@@ -1,5 +1,4 @@
 import fs from 'fs'
-import readline from 'readline'
 import path from 'path'
 import { fileURLToPath } from 'url'
 import { parseLogLine } from './parser.js'
@@ -8,9 +7,14 @@ import { insertLog, insertAlert, getStats, clearDatabase } from './db.js'
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 export class LogStreamer {
-  constructor(io, detector) {
+  constructor(io, engine) {
     this.io = io
-    this.detector = detector
+    this.detector = engine.bruteForceDetector
+    this.portScanDetector = engine.portScanDetector
+    this.eventQueue = engine.eventQueue
+    this.invertedIndex = engine.invertedIndex
+    this.alertHeap = engine.alertHeap
+    this.ipTrie = engine.ipTrie
     this.isStreaming = false
     this.timer = null
     this.currentLineIndex = 0
@@ -29,7 +33,20 @@ export class LogStreamer {
     this.lines = content
       .split('\n')
       .map(l => l.trim())
-      .filter(l => l.length > 0)
+      .filter(l => l.length > 0 && !l.startsWith('#'))
+  }
+
+  getEngineMetrics() {
+    const bfMetrics = this.detector.getMetrics()
+    const psMetrics = this.portScanDetector.getMetrics()
+    return {
+      queueSize: this.eventQueue.size(),
+      indexEntries: this.invertedIndex.getEntryCount(),
+      heapSize: this.alertHeap.size(),
+      trieEntries: this.ipTrie.size(),
+      activeIPs: Math.max(bfMetrics.activeIPs, psMetrics.activeIPs),
+      totalWindowEntries: bfMetrics.totalWindowEntries + psMetrics.totalWindowEntries
+    }
   }
 
   start(intervalMs = 300) {
@@ -48,7 +65,6 @@ export class LogStreamer {
       if (!this.isStreaming) return
 
       if (this.currentLineIndex >= this.lines.length) {
-        // Reset to beginning to continuously stream if demo loops, or stop
         this.currentLineIndex = 0
       }
 
@@ -59,25 +75,41 @@ export class LogStreamer {
         // 1. Long-term persistent storage in SQLite
         insertLog(event)
 
-        // 2. Data Structures Threat Detection (Sliding-Window Deque)
-        const alert = this.detector.processEvent(event)
+        // 2. Push into custom fixed-capacity Queue, Inverted Index, and IP Trie
+        this.eventQueue.enqueue(event)
+        this.invertedIndex.addEvent(event)
+        if (event.src_ip) this.ipTrie.insert(event.src_ip)
+        if (event.dst_ip) this.ipTrie.insert(event.dst_ip)
 
-        if (alert) {
+        // 3. Data Structures Threat Detection (Brute-Force + Port Scan)
+        const alertsToEmit = []
+        const bfAlert = this.detector.processEvent(event)
+        if (bfAlert) alertsToEmit.push(bfAlert)
+
+        const psAlert = this.portScanDetector.processEvent(event)
+        if (psAlert) alertsToEmit.push(psAlert)
+
+        for (const alert of alertsToEmit) {
           insertAlert(alert)
+          this.alertHeap.insert(alert)
           this.io.emit('new_alert', alert)
         }
 
-        // 3. Push real-time event to connected frontend
+        // 4. Push real-time event to connected frontend
         this.io.emit('new_event', event)
 
-        // 4. Push updated metrics and DS engine state
-        const dsMetrics = this.detector.getMetrics()
+        // 5. Push updated metrics and DS engine state
+        const dsMetrics = this.getEngineMetrics()
         const dbStats = getStats()
 
         this.io.emit('engine_update', {
+          queueSize: dsMetrics.queueSize,
+          indexEntries: dsMetrics.indexEntries,
+          heapSize: dsMetrics.heapSize,
           windowEntries: dsMetrics.totalWindowEntries,
           activeIPs: dsMetrics.activeIPs,
           bruteForceCount: dbStats.bruteForceCount,
+          portScanCount: dbStats.portScanCount,
           totalEvents: dbStats.totalLogs
         })
       }
@@ -101,12 +133,21 @@ export class LogStreamer {
     this.stop()
     this.currentLineIndex = 0
     this.detector.reset()
+    this.portScanDetector.reset()
+    this.eventQueue.clear()
+    this.invertedIndex.clear()
+    this.alertHeap.clear()
+    this.ipTrie.clear()
     clearDatabase()
     this.io.emit('stream_reset')
     this.io.emit('engine_update', {
+      queueSize: 0,
+      indexEntries: 0,
+      heapSize: 0,
       windowEntries: 0,
       activeIPs: 0,
       bruteForceCount: 0,
+      portScanCount: 0,
       totalEvents: 0
     })
   }
